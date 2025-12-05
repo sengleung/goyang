@@ -8,5 +8,6 @@ require (
 	github.com/google/go-cmp v0.7.0
 	github.com/kylelemons/godebug v1.1.0
 	github.com/openconfig/gnmi v0.14.1
+	github.com/openconfig/goyang v1.6.0
 	github.com/pborman/getopt v1.1.0
 )
