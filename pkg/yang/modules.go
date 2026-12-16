@@ -20,6 +20,7 @@ package yang
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -50,6 +51,12 @@ type Modules struct {
 	Path []string
 	// pathMap is used to prevent adding dups in Path.
 	pathMap map[string]bool
+
+	// Import defaults are separate from the public maps, whose bare-name
+	// entries continue to refer to the newest loaded revision. A pinned load
+	// must not choose or replace the default for an unversioned import.
+	defaultModules    map[string]*Module
+	defaultSubModules map[string]*Module
 }
 
 // NewModules returns a newly created and initialized Modules.
@@ -173,6 +180,7 @@ func (ms *Modules) add(n Node) error {
 		return fmt.Errorf("duplicate %s %s at %s and %s", kind, fullName, Source(o), Source(n))
 	}
 	m[fullName] = mod
+	ms.clearNamespaceCache()
 	if fullName == name {
 		return nil
 	}
@@ -189,44 +197,150 @@ func (ms *Modules) add(n Node) error {
 // FindModule returns the Module/Submodule specified by n, which must be a
 // *Include or *Import.  If n is a *Include then a submodule is returned.  If n
 // is a *Import then a module is returned.
+// An explicit revision must match exactly. For an unversioned lookup, the
+// normal file search policy selects the default independently of which
+// revisions are already loaded. If no source is available, the newest parsed
+// revision is used. The selected default is retained in a private cache.
 func (ms *Modules) FindModule(n Node) *Module {
 	name := n.NName()
 	rev := name
+	kind := "module"
 	var m map[string]*Module
+	var defaults map[string]*Module
 
 	switch i := n.(type) {
 	case *Include:
+		kind = "submodule"
 		m = ms.SubModules
+		defaults = ms.defaultSubModules
 		if i.RevisionDate != nil {
 			rev = name + "@" + i.RevisionDate.Name
 		}
 		// TODO(borman): we should check the BelongsTo field below?
 	case *Import:
 		m = ms.Modules
+		defaults = ms.defaultModules
 		if i.RevisionDate != nil {
 			rev = name + "@" + i.RevisionDate.Name
 		}
 	default:
 		return nil
 	}
-	if n := m[rev]; n != nil {
-		return n
+	// A pinned import must never fall back to the bare-name alias.
+	if rev != name {
+		if mod := m[rev]; mod != nil {
+			return mod
+		}
+		return ms.readModule(rev, kind)
 	}
-	if n := m[name]; n != nil {
-		return n
+	// Public aliases track the newest loaded revision; keep unversioned imports
+	// on their selected default even when another revision is loaded later.
+	if mod := defaults[name]; mod != nil {
+		return mod
 	}
+	mod := ms.readModule(name, kind)
+	if mod != nil {
+		if defaults == nil {
+			// NewModules leaves the default caches nil until an unversioned
+			// lookup succeeds. Allocate lazily here, also supporting callers
+			// that seed the public maps directly.
+			defaults = map[string]*Module{}
+			if kind == "submodule" {
+				ms.defaultSubModules = defaults
+			} else {
+				ms.defaultModules = defaults
+			}
+		}
+		defaults[name] = mod
+	}
+	return mod
+}
 
-	// Try to read first a module by revision
-	if err := ms.Read(rev); err != nil {
-		// if failed, try to read a module by its bare name
-		if err := ms.Read(name); err != nil {
+// readModule discovers a module before consulting the exact-revision cache.
+// This allows unversioned lookups to discover the default even when another
+// revision is cached, without parsing the same revision into the AST twice.
+func (ms *Modules) readModule(name, kind string) *Module {
+	m := ms.Modules
+	if kind == "submodule" {
+		m = ms.SubModules
+	}
+	base, _, pinned := strings.Cut(name, "@")
+	file, data, err := ms.findFile(name)
+	if err != nil && pinned {
+		// A bare filename is allowed to contain the requested revision.
+		file, data, err = ms.findFile(base)
+	}
+	if err != nil {
+		if !pinned {
+			// Modules supplied through Parse need not have source files.
+			return m[base]
+		}
+		return nil
+	}
+	ss, err := Parse(data, file, ms.ParseOptions.StatementOptions)
+	if err != nil {
+		return nil
+	}
+	var fullName string
+	for _, s := range ss {
+		if s.Keyword != kind || s.Argument != base {
+			continue
+		}
+		fullName = statementModuleFullName(s)
+		if pinned && fullName != name {
+			return nil
+		}
+		if mod := m[fullName]; mod != nil && mod.FullName() == fullName {
+			return mod
+		}
+		break
+	}
+	if fullName == "" {
+		return nil
+	}
+	// Read all top-level modules in the source, as Read does, but reuse exact
+	// revisions already parsed instead of reporting duplicates during lookup.
+	opts := newModuleOptions()
+	opts.addIncludeOnlySources(ms.ParseOptions.ModuleOptions)
+	for _, s := range ss {
+		modules := ms.Modules
+		if s.Keyword == "submodule" {
+			modules = ms.SubModules
+		}
+		key := statementModuleFullName(s)
+		if mod := modules[key]; mod != nil && mod.FullName() == key {
+			continue
+		}
+		n, err := buildASTWithTypeDict(s, ms.typeDict, opts)
+		if err != nil {
+			return nil
+		}
+		if err := ms.add(n); err != nil {
 			return nil
 		}
 	}
-	if n := m[rev]; n != nil {
-		return n
+	return m[fullName]
+}
+
+// statementModuleFullName matches Module.FullName before building an AST.
+// Older revision statements describe history, not other implemented revisions.
+func statementModuleFullName(s *Statement) string {
+	var revision string
+	for _, r := range s.SubStatements() {
+		if r.Keyword == "revision" && r.Argument > revision {
+			revision = r.Argument
+		}
 	}
-	return m[name]
+	if revision != "" {
+		return s.Argument + "@" + revision
+	}
+	return s.Argument
+}
+
+func (ms *Modules) clearNamespaceCache() {
+	ms.nsMu.Lock()
+	defer ms.nsMu.Unlock()
+	ms.byNS = map[string]*Module{}
 }
 
 // FindModuleByNamespace either returns the Module specified by the namespace
@@ -241,14 +355,19 @@ func (ms *Modules) FindModuleByNamespace(ns string) (*Module, error) {
 	}
 	var found *Module
 	for _, m := range ms.Modules {
+		// Revisions of one module share a namespace. Resolve that namespace
+		// to its public bare-name alias (the newest loaded revision).
+		// Different module names must still be rejected.
 		if m.Namespace.Name == ns {
-			switch {
-			case m == found:
-			case found != nil:
+			if found != nil && found.Name != m.Name {
 				return nil, fmt.Errorf("namespace %s matches two or more modules (%s, %s)",
 					ns, found.Name, m.Name)
-			default:
-				found = m
+			}
+			if found == nil {
+				found = ms.Modules[m.Name]
+				if found == nil {
+					found = m
+				}
 			}
 		}
 	}
