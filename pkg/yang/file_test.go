@@ -24,6 +24,10 @@ import (
 )
 
 func TestFindFile(t *testing.T) {
+	oldReadFile, oldScanDir := readFile, scanDir
+	t.Cleanup(func() {
+		readFile, scanDir = oldReadFile, oldScanDir
+	})
 	sep := string(os.PathSeparator)
 
 	for _, tt := range []struct {

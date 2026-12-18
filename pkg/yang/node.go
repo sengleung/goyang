@@ -158,7 +158,7 @@ func RootNode(n Node) *Module {
 func module(n Node) *Module {
 	m := RootNode(n)
 	if m.Kind() == "submodule" {
-		m = m.Modules.Modules[m.BelongsTo.Name]
+		m = m.Modules.FindModuleByName(m.BelongsTo.Name)
 	}
 	return m
 }
@@ -204,9 +204,9 @@ func FindNode(n Node, path string) (Node, error) {
 		n = mod
 		prefix, _ := getPrefix(parts[0])
 		if mod.Kind() == "submodule" {
-			m := mod.Modules.Modules[mod.BelongsTo.Name]
+			m := module(mod)
 			if m == nil {
-				return nil, fmt.Errorf("%s: unknown module %s", m.Name, mod.BelongsTo.Name)
+				return nil, fmt.Errorf("%s: unknown module %s", Source(mod), mod.BelongsTo.Name)
 			}
 			if prefix == "" || prefix == mod.BelongsTo.Prefix.Name {
 				goto processing

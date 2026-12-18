@@ -45,15 +45,54 @@ func (r resolvedIdentity) isEmpty() bool {
 	return r.Module == nil && r.Identity == nil
 }
 
+// identityModule finds the including revision for a submodule. Its parent's
+// public bare-name alias may point to a different revision.
+func (mod *Module) identityModule() *Module {
+	if mod.BelongsTo == nil {
+		return mod
+	}
+	public := mod.Modules.FindModuleByName(mod.BelongsTo.Name)
+	var owner *Module
+	for _, candidate := range mod.Modules.Modules {
+		if candidate.Name != mod.BelongsTo.Name || !includesSubmodule(candidate, mod, map[*Module]bool{}) {
+			continue
+		}
+		if candidate == public {
+			return candidate
+		}
+		if owner == nil || owner.FullName() < candidate.FullName() {
+			owner = candidate
+		}
+	}
+	if owner != nil {
+		return owner
+	}
+	return public
+}
+
+func includesSubmodule(parent, submodule *Module, seen map[*Module]bool) bool {
+	if parent == nil || seen[parent] {
+		return false
+	}
+	seen[parent] = true
+	for _, in := range parent.Include {
+		if in.Module == submodule || includesSubmodule(in.Module, submodule, seen) {
+			return true
+		}
+	}
+	return false
+}
+
 // newResolvedIdentity creates a resolved identity from an identity and its
-// associated module, and returns the prefixed name (Prefix:IdentityName)
-// along with the resolved identity.
+// owning module, and returns the revision-qualified module name and identity
+// name along with the resolved identity. Submodule identities use their
+// including module's revision.
 func newResolvedIdentity(m *Module, i *Identity) (string, *resolvedIdentity) {
 	r := &resolvedIdentity{
 		Module:   m,
 		Identity: i,
 	}
-	return i.modulePrefixedName(), r
+	return fmt.Sprintf("%s:%s", m.FullName(), i.Name), r
 }
 
 func appendIfNotIn(ids []*Identity, chk *Identity) []*Identity {
@@ -80,6 +119,10 @@ func addChildren(r *Identity, ids []*Identity) []*Identity {
 // findIdentityBase returns the resolved identity that is corresponds to the
 // baseStr string in the context of the module/submodule mod.
 func (mod *Module) findIdentityBase(baseStr string) (*resolvedIdentity, []error) {
+	return mod.findIdentityBaseInModule(baseStr, mod.identityModule())
+}
+
+func (mod *Module) findIdentityBaseInModule(baseStr string, owner *Module) (*resolvedIdentity, []error) {
 	var base resolvedIdentity
 	var ok bool
 	var errs []error
@@ -93,7 +136,10 @@ func (mod *Module) findIdentityBase(baseStr string) (*resolvedIdentity, []error)
 	case "", rootPrefix:
 		// This is a local identity which is defined within the current
 		// module
-		keyName := fmt.Sprintf("%s:%s", module(mod).Name, baseName)
+		if owner == nil {
+			return &base, []error{fmt.Errorf("%s: can't find parent module for identity base %s", source, baseStr)}
+		}
+		keyName := fmt.Sprintf("%s:%s", owner.FullName(), baseName)
 		base, ok = typeDict.identities.dict[keyName]
 		if !ok {
 			errs = append(errs, fmt.Errorf("%s: can't resolve the local base %s as %s", source, baseStr, keyName))
@@ -107,7 +153,7 @@ func (mod *Module) findIdentityBase(baseStr string) (*resolvedIdentity, []error)
 			break
 		}
 		// The identity we are looking for is modulename:basename.
-		if id, ok := typeDict.identities.dict[fmt.Sprintf("%s:%s", module(extmod).Name, baseName)]; ok {
+		if id, ok := typeDict.identities.dict[fmt.Sprintf("%s:%s", extmod.identityModule().FullName(), baseName)]; ok {
 			base = id
 			break
 		}
@@ -145,7 +191,7 @@ func (ms *Modules) resolveIdentities() []error {
 				continue
 			}
 			for _, i := range in.Module.Identities() {
-				keyName, r := newResolvedIdentity(in.Module, i)
+				keyName, r := newResolvedIdentity(mod, i)
 				ms.typeDict.identities.dict[keyName] = *r
 			}
 		}
@@ -162,7 +208,7 @@ func (ms *Modules) resolveIdentities() []error {
 
 			root := RootNode(i.Identity)
 			for _, b := range i.Identity.Base {
-				base, baseErr := root.findIdentityBase(b.asString())
+				base, baseErr := root.findIdentityBaseInModule(b.asString(), i.Module)
 
 				if baseErr != nil {
 					errs = append(errs, baseErr...)

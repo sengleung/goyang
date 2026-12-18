@@ -156,6 +156,7 @@ func TestNode(t *testing.T) {
 					belongs-to test {
 					  prefix "t";
 					}
+					revision 2008-01-01;
 				}
 			`,
 		},
@@ -222,6 +223,7 @@ func TestNode(t *testing.T) {
 						prefix "t2";
 						description "test2 module";
 					}
+					revision 2008-01-01;
 				}
 			`,
 			"test2": `

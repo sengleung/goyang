@@ -20,14 +20,18 @@ package yang
 
 import (
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 )
 
 // Modules contains information about all the top level modules and
 // submodules that are read into it via its Read method.
 type Modules struct {
-	Modules      map[string]*Module // All "module" nodes
-	SubModules   map[string]*Module // All "submodule" nodes
+	// Modules and SubModules contain exact revisions under "name@revision".
+	// Bare names are populated only when an unversioned default is selected.
+	Modules      map[string]*Module
+	SubModules   map[string]*Module
 	includes     map[*Module]bool   // Modules we have already done include on
 	nsMu         sync.Mutex         // nsMu protects the byNS map.
 	byNS         map[string]*Module // Cache of namespace lookup
@@ -71,19 +75,29 @@ func NewModules() *Modules {
 // actual .yang file or a module/submodule name (the base name of a .yang file,
 // e.g., foo.yang is named foo).  An error is returned if the file is not
 // found or there was an error parsing the file.
+// Reading an unversioned name also selects the module as the default if none
+// is already selected. Reading a revision-qualified name does not set a default.
+// Already loaded revisions are reused.
 func (ms *Modules) Read(name string) error {
-	name, data, err := ms.findFile(name)
+	unversioned := !strings.Contains(filepath.Base(name), "@")
+	file, data, err := ms.findFile(name)
 	if err != nil {
 		return err
 	}
-	return ms.Parse(data, name)
+	return ms.parse(data, file, unversioned, true)
 }
 
 // Parse parses data as YANG source and adds it to ms.  The name should reflect
-// the source of data.
+// the source of data. Each supplied module becomes its unversioned default if
+// none is already selected. To load a revision without selecting a default,
+// use Read with a revision-qualified name.
 // Note: If an error is returned, valid modules might still have been added to
 // the Modules cache.
 func (ms *Modules) Parse(data, name string) error {
+	return ms.parse(data, name, true, false)
+}
+
+func (ms *Modules) parse(data, name string, unversioned, reuse bool) error {
 	ss, err := Parse(data, name, ms.ParseOptions.StatementOptions)
 	if err != nil {
 		return err
@@ -91,11 +105,26 @@ func (ms *Modules) Parse(data, name string) error {
 	opts := newModuleOptions()
 	opts.addIncludeOnlySources(ms.ParseOptions.ModuleOptions)
 	for _, s := range ss {
+		if reuse && (s.Keyword == "module" || s.Keyword == "submodule") {
+			modules := ms.Modules
+			if s.Keyword == "submodule" {
+				modules = ms.SubModules
+			}
+			fullName := statementModuleFullName(s)
+			if mod := modules[fullName]; mod != nil && mod.FullName() == fullName {
+				// Read may discover a revision already loaded by a pinned import.
+				if unversioned && modules[mod.Name] == nil {
+					modules[mod.Name] = mod
+					ms.clearNamespaceCache()
+				}
+				continue
+			}
+		}
 		n, err := buildASTWithTypeDict(s, ms.typeDict, opts)
 		if err != nil {
 			return err
 		}
-		if err := ms.add(n); err != nil {
+		if err := ms.add(n, unversioned); err != nil {
 			return err
 		}
 	}
@@ -151,7 +180,8 @@ func GetModule(name string, sources ...string) (*Entry, []error) {
 // add adds Node n to ms.  n must be assignable to *Module (i.e., it is a
 // "module" or "submodule").  An error is returned if n is a duplicate of
 // a name already added, or n is not assignable to *Module.
-func (ms *Modules) add(n Node) error {
+// An unversioned load also selects the module as the default if none is set.
+func (ms *Modules) add(n Node, unversioned bool) error {
 	var m map[string]*Module
 
 	name := n.NName()
@@ -173,35 +203,41 @@ func (ms *Modules) add(n Node) error {
 		return fmt.Errorf("duplicate %s %s at %s and %s", kind, fullName, Source(o), Source(n))
 	}
 	m[fullName] = mod
-	if fullName == name {
-		return nil
-	}
-
-	// Add us to the map if:
-	// name has not been added before
-	// fullname is a more recent version of the entry.
-	if o := m[name]; o == nil || o.FullName() < fullName {
+	if unversioned && m[name] == nil {
 		m[name] = mod
 	}
+	ms.clearNamespaceCache()
 	return nil
 }
 
 // FindModule returns the Module/Submodule specified by n, which must be a
 // *Include or *Import.  If n is a *Include then a submodule is returned.  If n
 // is a *Import then a module is returned.
+// An explicit revision must match exactly. For an unversioned lookup, the
+// default supplied by Parse or an earlier unversioned load is used. Otherwise
+// a default is selected using the normal file search policy and cached under
+// the bare name.
 func (ms *Modules) FindModule(n Node) *Module {
 	name := n.NName()
 	rev := name
+	kind := "module"
 	var m map[string]*Module
 
 	switch i := n.(type) {
 	case *Include:
+		if i.Module != nil {
+			return i.Module
+		}
+		kind = "submodule"
 		m = ms.SubModules
 		if i.RevisionDate != nil {
 			rev = name + "@" + i.RevisionDate.Name
 		}
 		// TODO(borman): we should check the BelongsTo field below?
 	case *Import:
+		if i.Module != nil {
+			return i.Module
+		}
 		m = ms.Modules
 		if i.RevisionDate != nil {
 			rev = name + "@" + i.RevisionDate.Name
@@ -209,24 +245,111 @@ func (ms *Modules) FindModule(n Node) *Module {
 	default:
 		return nil
 	}
-	if n := m[rev]; n != nil {
-		return n
+	if mod := m[rev]; mod != nil {
+		return mod
 	}
-	if n := m[name]; n != nil {
-		return n
+	mod := ms.readModule(rev, kind)
+	if mod != nil && rev == name {
+		m[name] = mod
+		ms.clearNamespaceCache()
 	}
+	return mod
+}
 
-	// Try to read first a module by revision
-	if err := ms.Read(rev); err != nil {
-		// if failed, try to read a module by its bare name
-		if err := ms.Read(name); err != nil {
-			return nil
+// FindModuleByName returns a loaded module or submodule without reading source
+// files or selecting a default. An exact key or selected default is preferred;
+// otherwise the newest loaded revision is returned. Modules take precedence
+// over submodules with the same name.
+func (ms *Modules) FindModuleByName(name string) *Module {
+	for _, modules := range []map[string]*Module{ms.Modules, ms.SubModules} {
+		if mod := modules[name]; mod != nil {
+			return mod
+		}
+		var found *Module
+		for _, mod := range modules {
+			if mod.Name == name && (found == nil || found.FullName() < mod.FullName()) {
+				found = mod
+			}
+		}
+		if found != nil {
+			return found
 		}
 	}
-	if n := m[rev]; n != nil {
-		return n
+	return nil
+}
+
+// readModule discovers a module before consulting the exact-revision cache.
+// This allows unversioned lookups to discover the default even when another
+// revision is cached, without parsing the same revision into the AST twice.
+func (ms *Modules) readModule(name, kind string) *Module {
+	m := ms.Modules
+	if kind == "submodule" {
+		m = ms.SubModules
 	}
-	return m[name]
+	base, _, pinned := strings.Cut(name, "@")
+	file, data, err := ms.findFile(name)
+	if err != nil && pinned {
+		// A bare filename is allowed to contain the requested revision.
+		file, data, err = ms.findFile(base)
+	}
+	if err != nil {
+		return nil
+	}
+	ss, err := Parse(data, file, ms.ParseOptions.StatementOptions)
+	if err != nil {
+		return nil
+	}
+	for _, s := range ss {
+		if s.Keyword != kind || s.Argument != base {
+			continue
+		}
+		fullName := statementModuleFullName(s)
+		if pinned && fullName != name {
+			return nil
+		}
+		if mod := m[fullName]; mod != nil && mod.FullName() == fullName {
+			return mod
+		}
+		opts := newModuleOptions()
+		opts.addIncludeOnlySources(ms.ParseOptions.ModuleOptions)
+		// A failed implicit load must not leave typedefs from a partial AST.
+		types := newTypeDictionary()
+		n, err := buildASTWithTypeDict(s, types, opts)
+		if err != nil {
+			return nil
+		}
+		if err := ms.add(n, false); err != nil {
+			return nil
+		}
+		for node, typedefs := range types.dict {
+			for name, td := range typedefs {
+				ms.typeDict.add(node, name, td)
+			}
+		}
+		return n.(*Module)
+	}
+	return nil
+}
+
+// statementModuleFullName matches Module.FullName before building an AST.
+// Older revision statements describe history, not other implemented revisions.
+func statementModuleFullName(s *Statement) string {
+	var revision string
+	for _, r := range s.SubStatements() {
+		if r.Keyword == "revision" && r.Argument > revision {
+			revision = r.Argument
+		}
+	}
+	if revision != "" {
+		return s.Argument + "@" + revision
+	}
+	return s.Argument
+}
+
+func (ms *Modules) clearNamespaceCache() {
+	ms.nsMu.Lock()
+	defer ms.nsMu.Unlock()
+	ms.byNS = map[string]*Module{}
 }
 
 // FindModuleByNamespace either returns the Module specified by the namespace
@@ -241,14 +364,16 @@ func (ms *Modules) FindModuleByNamespace(ns string) (*Module, error) {
 	}
 	var found *Module
 	for _, m := range ms.Modules {
+		// Revisions of one module share a namespace. Resolve that namespace
+		// to its default, or the newest loaded revision if no default has
+		// been selected. Different module names must still be rejected.
 		if m.Namespace.Name == ns {
-			switch {
-			case m == found:
-			case found != nil:
+			if found != nil && found.Name != m.Name {
 				return nil, fmt.Errorf("namespace %s matches two or more modules (%s, %s)",
 					ns, found.Name, m.Name)
-			default:
-				found = m
+			}
+			if found == nil {
+				found = ms.FindModuleByName(m.Name)
 			}
 		}
 	}
@@ -410,13 +535,14 @@ func (ms *Modules) Process() []error {
 func (ms *Modules) applyDeviations(opts ...DeviateOpt) []error {
 	opts = append([]DeviateOpt{ms.ParseOptions.DeviateOptions}, opts...)
 	var errs []error
-	dvP := map[string]bool{} // cache the modules we've handled since we have both modname and modname@revision-date
+	// Aliases share a module pointer; different revisions must each be processed.
+	dvP := map[*Module]bool{}
 	for _, devmods := range []map[string]*Module{ms.Modules, ms.SubModules} {
 		for _, m := range devmods {
 			e := ToEntry(m)
-			if !dvP[e.Name] {
+			if !dvP[m] {
 				errs = append(errs, e.ApplyDeviate(opts...)...)
-				dvP[e.Name] = true
+				dvP[m] = true
 			}
 		}
 	}
@@ -426,11 +552,18 @@ func (ms *Modules) applyDeviations(opts ...DeviateOpt) []error {
 // include resolves all the include and import statements for m.  It returns
 // an error if m, or recursively, any of the modules it includes or imports,
 // reference a module that cannot be found.
-func (ms *Modules) include(m *Module) error {
+func (ms *Modules) include(m *Module) (err error) {
 	if ms.includes[m] {
 		return nil
 	}
 	ms.includes[m] = true
+	// Keep the marker while detecting cycles, but retry failed resolutions on
+	// a later Process call instead of treating their imports as complete.
+	defer func() {
+		if err != nil {
+			delete(ms.includes, m)
+		}
+	}()
 
 	// First process any includes in this module.
 	for _, i := range m.Include {

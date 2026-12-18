@@ -1465,7 +1465,7 @@ func (e *Entry) Namespace() *Value {
 	if e != nil && e.Node != nil {
 		if root := RootNode(e.Node); root != nil {
 			if root.Kind() == "submodule" {
-				root = root.Modules.Modules[root.BelongsTo.Name]
+				root = module(root)
 				if root == nil {
 					return new(Value)
 				}
